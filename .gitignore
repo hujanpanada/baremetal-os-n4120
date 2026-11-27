@@ -1,0 +1,10 @@
+build/
+models/
+runs/
+*.elf
+*.elf64
+*.iso
+*.asmbin
+*.o
+__pycache__/
+*.pyc

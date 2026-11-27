@@ -1,0 +1,180 @@
+name: Build & Verify (SSE4.1 / No-AVX)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      build_qwen_iso:
+        description: "Download Qwen/Qwen3-0.6B, export .asmbin, and build bootable ISO"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install toolchain & QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm binutils qemu-system-x86 python3 python3-numpy file
+
+      - name: Build FAST_Q8=1 (Phase 1 + test_math + Phase 2 OS)
+        run: |
+          make all FAST_Q8=1
+          make check-all FAST_Q8=1
+
+      - name: Run SIMD & math unit tests (FAST_Q8=1)
+        run: |
+          python3 scripts/test_math.py build/test_math
+
+      - name: Generate tiny synthetic .asmbin models (v1 FP32 & v2 FP16)
+        run: |
+          mkdir -p /var/tmp/ci_models
+          python3 scripts/gen_tiny_asmbin.py --out /var/tmp/ci_models/tiny_v2.asmbin --scale-dtype fp16
+          python3 scripts/gen_tiny_asmbin.py --out /var/tmp/ci_models/tiny_v1.asmbin --scale-dtype fp32
+
+      - name: No-AVX QEMU boot & Phase 1 vs Phase 2 parity test (FAST_Q8=1)
+        run: |
+          python3 - <<'PY'
+          import re, subprocess
+
+          QEMU_CPU = "qemu64,+ssse3,+sse4.1,+sse4.2,-avx,-avx2,-fma,-f16c"
+          for label, model in [("v2_fp16", "/var/tmp/ci_models/tiny_v2.asmbin"), ("v1_fp32", "/var/tmp/ci_models/tiny_v1.asmbin")]:
+              p1 = subprocess.run(
+                  ["./build/asm-llm", "-m", model, "-p", "Hi", "--raw", "-n", "12", "-t", "3", "--print-tokens"],
+                  capture_output=True, text=True, check=True, timeout=30
+              )
+              p1_pt = re.search(r"PROMPT_TOKENS:([0-9,]+)", p1.stderr).group(1)
+              p1_gt = re.search(r"GEN_TOKENS:([0-9,]+)", p1.stderr).group(1)
+
+              p2 = subprocess.run(
+                  [
+                      "qemu-system-x86_64",
+                      "-cpu", QEMU_CPU,
+                      "-m", "512M",
+                      "-smp", "3",
+                      "-kernel", "build/asm-llm-os.elf",
+                      "-initrd", model,
+                      "-append", "prompt=Hi raw=1 max_tokens=12 ctx=128 shutdown=1 print_tokens=1",
+                      "-nographic",
+                  ],
+                  capture_output=True, text=True, check=True, timeout=60
+              )
+              out = p2.stdout
+              assert "SSE4.1" in out, f"[{label}] Missing SSE4.1 banner:\n{out}"
+              assert "3/3 x86-64 cores online" in out, f"[{label}] Missing 3/3 SMP cores:\n{out}"
+              p2_pt = re.search(r"PROMPT_TOKENS:([0-9,]+)", out).group(1)
+              p2_gt = re.search(r"GEN_TOKENS:([0-9,]+)", out).group(1)
+              assert p1_pt == p2_pt, f"[{label}] PROMPT_TOKENS mismatch: {p1_pt} != {p2_pt}"
+              assert p1_gt == p2_gt, f"[{label}] GEN_TOKENS mismatch: {p1_gt} != {p2_gt}"
+              print(f"[{label}] FAST_Q8=1 parity OK: PROMPT={p2_pt} GEN={p2_gt}")
+          PY
+
+      - name: Save FAST_Q8=1 artifacts
+        run: |
+          mkdir -p /var/tmp/artifacts-fast
+          cp build/asm-llm build/test_math build/asm-llm-os.elf /var/tmp/artifacts-fast/
+
+      - name: Build & verify FAST_Q8=0 (legacy FP32 activations)
+        run: |
+          make clean
+          make all FAST_Q8=0
+          make isa-check FAST_Q8=0
+          python3 scripts/test_math.py build/test_math
+
+      - name: No-AVX QEMU boot & Phase 1 vs Phase 2 parity test (FAST_Q8=0)
+        run: |
+          python3 - <<'PY'
+          import re, subprocess
+
+          QEMU_CPU = "qemu64,+ssse3,+sse4.1,+sse4.2,-avx,-avx2,-fma,-f16c"
+          model = "/var/tmp/ci_models/tiny_v2.asmbin"
+          p1 = subprocess.run(
+              ["./build/asm-llm", "-m", model, "-p", "Hi", "--raw", "-n", "12", "-t", "3", "--print-tokens"],
+              capture_output=True, text=True, check=True, timeout=30
+          )
+          p1_gt = re.search(r"GEN_TOKENS:([0-9,]+)", p1.stderr).group(1)
+          p2 = subprocess.run(
+              [
+                  "qemu-system-x86_64",
+                  "-cpu", QEMU_CPU,
+                  "-m", "512M",
+                  "-smp", "3",
+                  "-kernel", "build/asm-llm-os.elf",
+                  "-initrd", model,
+                  "-append", "prompt=Hi raw=1 max_tokens=12 ctx=128 shutdown=1 print_tokens=1",
+                  "-nographic",
+              ],
+              capture_output=True, text=True, check=True, timeout=60
+          )
+          p2_gt = re.search(r"GEN_TOKENS:([0-9,]+)", p2.stdout).group(1)
+          assert p1_gt == p2_gt, f"FAST_Q8=0 GEN_TOKENS mismatch: {p1_gt} != {p2_gt}"
+          print(f"[FAST_Q8=0] parity OK: GEN={p2_gt}")
+          PY
+
+      - name: Upload SSE4.1 binaries (FAST_Q8=1)
+        uses: actions/upload-artifact@v4
+        with:
+          name: baremetal-os-n4120-binaries
+          path: |
+            /var/tmp/artifacts-fast/asm-llm
+            /var/tmp/artifacts-fast/test_math
+            /var/tmp/artifacts-fast/asm-llm-os.elf
+
+  build-qwen3-iso:
+    if: github.event_name == 'workflow_dispatch' && inputs.build_qwen_iso == true
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install toolchain, ISO tools & Python deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm binutils qemu-system-x86 grub-pc-bin grub-efi-amd64-bin grub-common mtools xorriso python3 python3-pip
+          python3 -m pip install --break-system-packages numpy huggingface_hub safetensors
+
+      - name: Download Qwen/Qwen3-0.6B & export .asmbin v2
+        run: |
+          python3 - <<'PY'
+          from huggingface_hub import snapshot_download
+          snapshot_download(
+              "Qwen/Qwen3-0.6B",
+              local_dir="models/qwen3-0.6b-bf16",
+              allow_patterns=["config.json", "model.safetensors", "tokenizer.json"],
+          )
+          PY
+          python3 scripts/export_weights.py --model-dir models/qwen3-0.6b-bf16 --out models/qwen3-0.6b-q8_0.asmbin --scale-dtype fp16
+
+      - name: Build OS ELF & bootable BIOS+UEFI ISO
+        run: |
+          make os FAST_Q8=1
+          make os-iso MODEL=models/qwen3-0.6b-q8_0.asmbin FAST_Q8=1
+
+      - name: Smoke test Qwen3-0.6B OS in QEMU (No-AVX)
+        run: |
+          qemu-system-x86_64 \
+            -cpu qemu64,+ssse3,+sse4.1,+sse4.2,-avx,-avx2,-fma,-f16c \
+            -m 2G -smp 4 \
+            -kernel build/asm-llm-os.elf \
+            -initrd models/qwen3-0.6b-q8_0.asmbin \
+            -append 'prompt="Say hello in one short sentence." max_tokens=16 ctx=512 think=0 shutdown=1' \
+            -nographic
+
+      - name: Upload Qwen3-0.6B ISO & .asmbin artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: baremetal-os-n4120-qwen3-iso
+          path: |
+            build/asm-llm-os.iso
+            models/qwen3-0.6b-q8_0.asmbin
